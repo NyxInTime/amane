@@ -2,127 +2,188 @@ use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 
-use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::Workspace;
 
-#[derive(Deserialize, Debug)]
-struct Payload {
-    pub data: Vec<WorkspaceData>,
-    #[allow(unused)]
-    pub event: String,
-}
-
-#[derive(Deserialize, Debug, Clone)]
-pub struct WorkspacesResponse {
-    pub ok: Vec<WorkspaceData>,
-}
-
-#[derive(Deserialize, Debug, Clone)]
-pub struct WorkspaceData {
-    #[allow(unused)]
-    pub id: String,
-    pub name: String,
-    pub index: u32,
-    pub output: String,
-    #[allow(unused)]
-    pub layout: String,
-    pub active: bool,
-    pub focused: bool,
-    #[allow(unused)]
-    pub occupied: bool,
-    pub urgent: bool,
-    pub window_count: u32,
-    #[allow(unused)]
-    pub layout_override: bool,
-    #[allow(unused)]
-    pub named: bool,
-    #[allow(unused)]
-    pub focused_window: Option<String>,
-}
-
-pub fn listen(mut on_change: impl FnMut(Vec<Workspace>)) {
-    // write send
-    let Some(stream) = send(r#"{"cmd":"subscribe","events":["workspaces"]}"#) else {
-        return;
-    };
-
-    for line in BufReader::new(stream).lines() {
-        let Ok(line) = line else {
-            return;
-        };
-
-        let Some(event) = parse(&line) else {
-            continue;
-        };
-
-        let mut workspaces = Vec::new();
-        event.iter().for_each(|w| {
-            workspaces.push(Workspace {
-                id: workspaces.len() as i64,
-                index: w.index,
-                name: Some(w.name.clone()),
-                output: Some(w.output.clone()),
-                active: w.active,
-                focused: w.focused,
-                urgent: w.urgent,
-                windows: w.window_count,
-            });
-        });
-
-        on_change(workspaces);
-    }
-}
-
-// I could maybe send the request not formatted, but idk. would probably be a better idea, idk
-pub fn send(request: &str) -> Option<UnixStream> {
-    let path = env::var("UMBRIEL_SOCKET").ok()?;
-
-    let payload = format!("{}\n", request);
-
+// the command goes out as one line of json
+fn send(command: &Value) -> Option<UnixStream> {
+    let path = env::var_os("UMBRIEL_SOCKET")?;
     let mut stream = UnixStream::connect(path).ok()?;
 
-    stream.write_all(payload.as_bytes()).ok()?;
+    stream.write_all(format!("{command}\n").as_bytes()).ok()?;
 
     Some(stream)
 }
 
-//TODO fix this later, for now i just want to be able to see that the info comes in
-fn parse(payload: &str) -> Option<Vec<WorkspaceData>> {
-    match serde_json::from_str::<Payload>(payload) {
-        Ok(response) => Some(response.data),
-        _ => None,
-    }
+fn request(command: &Value) -> Option<String> {
+    let stream = send(command)?;
+    let mut reply = String::new();
+
+    BufReader::new(stream).read_line(&mut reply).ok()?;
+
+    Some(reply)
 }
-fn parse_workspaces(workspaces: &str) -> Option<Vec<WorkspaceData>> {
-    match serde_json::from_str::<WorkspacesResponse>(workspaces) {
-        Ok(response) => Some(response.ok),
-        Err(_) => None,
-    }
+
+fn workspaces() -> Option<Vec<Workspace>> {
+    parse(&request(&json!({ "cmd": "workspaces" }))?)
 }
 
 pub fn focus_workspace(id: i64) {
-    let Some(stream) = send(r#"{"cmd":"workspaces"}"#) else {
-        return;
-    };
-    let mut reply = String::new();
-    let _ = BufReader::new(stream).read_line(&mut reply);
-    let Some(workspaces) = parse_workspaces(&reply) else {
-        return;
-    };
-    let Some(workspace): Option<WorkspaceData> = workspaces.get(id as usize).cloned() else {
-        return;
-    };
-    let arg = format!("workspace-switch:{}/{}", workspace.index, workspace.output);
-    let request = json!({
-    "cmd": "msg",
-    "arg": arg,
-    }); //r#"{"cmd":"msg","arg":"workspace-switch:3/HDMI-A-1"}"#;
-    let Some(stream) = send(&request.to_string()) else {
-        return;
-    };
-    let mut reply = String::new();
+    let _ = focus(id);
+}
 
-    let _ = BufReader::new(stream).read_line(&mut reply);
+fn focus(id: i64) -> Option<()> {
+    let list = workspaces()?;
+    let workspace = list.iter().find(|workspace| workspace.id == id)?;
+
+    // a named workspace is switched to by name, any other by its number
+    let target = match &workspace.name {
+        Some(name) => name.clone(),
+        None => workspace.index.to_string(),
+    };
+
+    request(&json!({ "cmd": "msg", "arg": format!("workspace-switch:{target}") }))?;
+
+    Some(())
+}
+
+pub fn listen(mut on_change: impl FnMut(Vec<Workspace>)) {
+    let Some(stream) = send(&json!({ "cmd": "subscribe", "events": ["workspaces"] })) else {
+        return;
+    };
+
+    // asked after subscribing, so a change while the list is being fetched is not missed
+    if let Some(list) = workspaces() {
+        on_change(list);
+    }
+
+    events(BufReader::new(stream), on_change);
+}
+
+// every event carries the full list
+// until the compositor closes the connection
+fn events(reader: impl BufRead, mut on_change: impl FnMut(Vec<Workspace>)) {
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            return;
+        };
+
+        if let Some(list) = parse(&line) {
+            on_change(list);
+        }
+    }
+}
+
+// the reply to a query is {"ok": [...]}, an event is {"event": "workspaces", "data": [...]}
+// so we parse it keeping that in mind
+fn parse(line: &str) -> Option<Vec<Workspace>> {
+    let value: Value = serde_json::from_str(line).ok()?;
+
+    let items = match value["event"].as_str() {
+        Some("workspaces") => &value["data"],
+
+        // events about anything else
+        Some(_) => return None,
+
+        None => &value["ok"],
+    };
+
+    items.as_array()?.iter().map(workspace).collect()
+}
+
+fn workspace(value: &Value) -> Option<Workspace> {
+    let index = u32::try_from(value["index"].as_u64()?).ok()?;
+    let focused = value["focused"].as_bool().unwrap_or(false);
+
+    // a workspace that only has its number for a name actually has no name
+    let name = value["name"].as_str().filter(|name| {
+        value["named"]
+            .as_bool()
+            .unwrap_or(*name != index.to_string())
+    });
+
+    Some(Workspace {
+        id: value["id"].as_i64().unwrap_or_else(|| i64::from(index)),
+        index,
+        name: name.map(String::from),
+        output: value["output"].as_str().map(String::from),
+        active: value["active"].as_bool().unwrap_or(focused),
+        focused,
+        urgent: value["urgent"].as_bool().unwrap_or(false),
+        windows: value["window_count"]
+            .as_u64()
+            .and_then(|count| u32::try_from(count).ok())
+            .unwrap_or(0),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const WORKSPACES_QUERY: &str = r#"{ "ok":[
+            { "id":1, "index":1, "name":"1",   "named":false, "output":"eDP-1", "active":true,  "focused":true,  "urgent":false, "window_count":3 },
+            { "id":2, "index":2, "name":"web", "named":true,  "output":"eDP-1", "active":false, "focused":false, "urgent":true,  "window_count":1 }
+        ]}"#;
+
+    #[test]
+    fn reads_workspaces_from_query() {
+        let list = parse(WORKSPACES_QUERY).expect("failed to parse query");
+
+        assert_eq!(list.len(), 2);
+
+        assert_eq!(list[0].windows, 3);
+        assert_eq!(list[0].name, None);
+        assert!(list[0].focused && list[0].active);
+
+        assert_eq!(list[1].name.as_deref(), Some("web"));
+        assert!(list[1].urgent && !list[1].active);
+        assert_eq!(list[1].output.as_deref(), Some("eDP-1"));
+    }
+
+    #[test]
+    fn follows_event_stream_snapshots_until_eof() {
+        let first = r#"{"event":"workspaces","data":[{"id":1,"index":1,"name":"1","named":false,"output":"eDP-1","active":true,"focused":true,"urgent":false,"window_count":2}]}"#;
+        let second = r#"{"event":"workspaces","data":[{"id":1,"index":1,"name":"1","named":false,"output":"eDP-1","active":true,"focused":true,"urgent":false,"window_count":5}]}"#;
+
+        let input = format!("{first}\n{{\"event\":\"windows\",\"data\":[]}}\ninvalid\n{second}\n");
+
+        let mut updates = Vec::new();
+
+        events(Cursor::new(input), |list| updates.push(list));
+
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0][0].windows, 2);
+        assert_eq!(updates[1][0].windows, 5);
+    }
+
+    #[test]
+    fn a_missing_id_falls_back_to_the_index() {
+        let list = parse(r#"{ "ok":[{ "index": 2, "output": "DP-1", "focused": true }] }"#)
+            .expect("failed to parse workspace without id");
+
+        assert_eq!(list[0].id, 2);
+        assert_eq!(list[0].index, 2);
+        assert!(list[0].focused && list[0].active);
+    }
+
+    #[test]
+    fn a_name_that_is_not_the_number_counts_as_named_when_unmarked() {
+        let list =
+            parse(r#"{ "ok":[{ "index": 1, "name": "1" }, { "index": 2, "name": "web" }] }"#)
+                .expect("failed to parse names");
+
+        assert_eq!(list[0].name, None);
+        assert_eq!(list[1].name.as_deref(), Some("web"));
+    }
+
+    #[test]
+    fn ignores_other_events_and_fragments() {
+        assert!(parse(r#"{"event":"windows","data":[]}"#).is_none());
+        assert!(parse(r#"{ "id":1, "index":1, "window_count":2 }"#).is_none());
+        assert!(parse(r#"{ "ok":[{ "id":1 }] }"#).is_none());
+        assert!(parse("]}").is_none());
+    }
 }
